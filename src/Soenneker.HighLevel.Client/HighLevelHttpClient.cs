@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Net.Http;
 using System.Threading;
@@ -17,6 +18,7 @@ public sealed class HighLevelHttpClient : IHighLevelHttpClient
 {
     private readonly IHttpClientCache _httpClientCache;
     private readonly string _version;
+    private readonly ConditionalWeakTable<string, string> _lookups = new();
     private readonly ConcurrentDictionary<string, byte> _clientIds = new();
     private readonly string _cachePrefix = $"{nameof(HighLevelHttpClient)}:{Guid.NewGuid():N}";
 
@@ -44,8 +46,12 @@ public sealed class HighLevelHttpClient : IHighLevelHttpClient
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
 
-        string clientId = $"{_cachePrefix}:{XxHash3Util.Hash(apiKey)}";
-        _clientIds.TryAdd(clientId, 0);
+        string clientId = _lookups.GetOrAdd(apiKey, static (key, provider) =>
+        {
+            string id = $"{provider._cachePrefix}:{XxHash3Util.Hash(key)}";
+            provider._clientIds.TryAdd(id, 0);
+            return id;
+        }, this);
 
         return _httpClientCache.Get(clientId, (apiKey, version: _version), static state => new HttpClientOptions
         {
