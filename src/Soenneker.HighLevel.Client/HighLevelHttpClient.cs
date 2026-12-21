@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Net.Http;
@@ -19,25 +18,31 @@ public sealed class HighLevelHttpClient : IHighLevelHttpClient
     private readonly IHttpClientCache _httpClientCache;
     private readonly string _version;
     private readonly ConditionalWeakTable<string, string> _lookups = new();
-    private readonly ConcurrentDictionary<string, byte> _clientIds = new();
-    private readonly string _cachePrefix = $"{nameof(HighLevelHttpClient)}:{Guid.NewGuid():N}";
+    private readonly HashSet<string> _clientIds = new(StringComparer.Ordinal);
+    private static readonly string _prefix = nameof(HighLevelHttpClient) + ":" + System.Security.Cryptography.RandomNumberGenerator.GetHexString(16, lowercase: true);
+    private static long _nextId;
+    private readonly string _cachePrefix = string.Create(_prefix.Length + 16, Interlocked.Increment(ref _nextId), static (buffer, id) =>
+    {
+        _prefix.AsSpan().CopyTo(buffer);
+        id.TryFormat(buffer[_prefix.Length..], out _, "x16");
+    });
 
     private static readonly Uri _prodBaseUrl = new("https://services.leadconnectorhq.com/", UriKind.Absolute);
 
     public HighLevelHttpClient(IHttpClientCache httpClientCache, IConfiguration config)
     {
         _httpClientCache = httpClientCache;
-        _version = config.GetValue<string>("HighLevel:Version") ?? "2021-07-28";
+        _version = config["HighLevel:Version"] ?? "2021-07-28";
     }
 
     public ValueTask<HttpClient> Get(CancellationToken cancellationToken = default)
     {
-        return _httpClientCache.Get(_cachePrefix, (prodBaseUrl: _prodBaseUrl, version: _version), static state => new HttpClientOptions
+        return _httpClientCache.Get(_cachePrefix, _version, static version => new HttpClientOptions
         {
-            BaseAddress = state.prodBaseUrl,
+            BaseAddress = _prodBaseUrl,
             DefaultRequestHeaders = new Dictionary<string, string>
             {
-                {"Version", state.version}
+                {"Version", version}
             }
         }, cancellationToken);
     }
@@ -49,7 +54,8 @@ public sealed class HighLevelHttpClient : IHighLevelHttpClient
         string clientId = _lookups.GetOrAdd(apiKey, static (key, provider) =>
         {
             string id = $"{provider._cachePrefix}:{XxHash3Util.Hash(key)}";
-            provider._clientIds.TryAdd(id, 0);
+            lock (provider._clientIds)
+                provider._clientIds.Add(id);
             return id;
         }, this);
 
@@ -58,7 +64,7 @@ public sealed class HighLevelHttpClient : IHighLevelHttpClient
             BaseAddress = _prodBaseUrl,
             DefaultRequestHeaders = new Dictionary<string, string>
             {
-                {"Authorization", $"Bearer {state.apiKey}"},
+                {"Authorization", "Bearer " + state.apiKey},
                 {"Version", state.version}
             }
         }, cancellationToken);
@@ -67,11 +73,24 @@ public sealed class HighLevelHttpClient : IHighLevelHttpClient
     /// <summary>
     /// Releases resources used by the current instance.
     /// </summary>
+    private string[] SnapshotClientIds()
+    {
+        lock (_clientIds)
+        {
+            if (_clientIds.Count == 0)
+                return [];
+
+            var ids = new string[_clientIds.Count];
+            _clientIds.CopyTo(ids);
+            return ids;
+        }
+    }
+
     public void Dispose()
     {
         _httpClientCache.RemoveSync(_cachePrefix);
 
-        foreach (string clientId in _clientIds.Keys)
+        foreach (string clientId in SnapshotClientIds())
         {
             _httpClientCache.RemoveSync(clientId);
         }
@@ -85,7 +104,7 @@ public sealed class HighLevelHttpClient : IHighLevelHttpClient
     {
         await _httpClientCache.Remove(_cachePrefix);
 
-        foreach (string clientId in _clientIds.Keys)
+        foreach (string clientId in SnapshotClientIds())
         {
             await _httpClientCache.Remove(clientId);
         }
